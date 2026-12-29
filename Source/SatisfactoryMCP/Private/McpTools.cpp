@@ -1978,10 +1978,19 @@ namespace
 				// hologram reports its placement as finished. The game routes the spline
 				// (bends, inclines, support poles) and connects both ends in Construct.
 				H->UpdateHologramPlacement(HitFrom);
+				// The game treats a "release" click as a quick tap and may refuse to finish a
+				// free end (the pole adjust step) with it; follow up with a normal press then.
+				AFGSplineHologram* Spline = Cast<AFGSplineHologram>(H);
+				auto Click = [&]() -> bool
+				{
+					const ESplineHologramBuildStep Before = Spline ? Spline->GetCurrentBuildStep() : ESplineHologramBuildStep::SHBS_FindStart;
+					if (H->DoMultiStepPlacement(true)) return true;
+					return Spline && Spline->GetCurrentBuildStep() == Before && H->DoMultiStepPlacement(false);
+				};
 				bool bDone = false;
 				for (int32 i = 0; i < MaxSteps && !bDone; ++i)
 				{
-					if (H->DoMultiStepPlacement(true))
+					if (Click())
 					{
 						bDone = true;
 						break;
@@ -1997,7 +2006,7 @@ namespace
 					for (int32 t = 0; t < 20 && !bDone; ++t)
 					{
 						H->Tick(0.05f);
-						if (H->DoMultiStepPlacement(true))
+						if (Click())
 						{
 							bDone = true;
 							break;
@@ -2020,11 +2029,15 @@ namespace
 							break;
 						}
 					}
-					if (!(bDry && bSoftOnly))
+					// At the pole adjust step both ends are already set, so the belt can be built
+					// as it stands. Any earlier step means the end was never placed.
+					const bool bEndPlaced = Spline && Spline->GetCurrentBuildStep() == ESplineHologramBuildStep::SHBS_AdjustPole;
+					if (!(bSoftOnly && (bDry || bEndPlaced)))
 					{
 						const FString Dq = HoloDisqualifierText(H);
+						const int32 Step = Spline ? static_cast<int32>(Spline->GetCurrentBuildStep()) : -1;
 						H->Destroy();
-						return FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\"}"), *Dq);
+						return FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\",\"step\":%d}"), *Dq, Step);
 					}
 				}
 
