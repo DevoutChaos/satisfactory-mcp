@@ -813,88 +813,47 @@ namespace
 				return;
 			}
 			UFGInventoryComponent* TargetInv = nullptr;
-			auto PropInv=[&](AActor* A,const TCHAR* Name)->UFGInventoryComponent*
-			{
-				for (TFieldIterator<FObjectProperty> Pit(A->GetClass()); Pit; ++Pit)
-				{
-					if (FCString::Stricmp(*Pit->GetName(), Name) == 0)
-					{
-						UObject* V = Pit->GetObjectPropertyValue(A);
-						return Cast<UFGInventoryComponent>(V);
-					}
-				}
-				return nullptr;
-			};
 			if (bStorage)
 			{
+				// A machine can own several inventories and the first one is usually the
+				// power shard slots, so pick the right one by its reflected property. That
+				// also stays valid if the game's class layout differs from our headers.
+				static const TCHAR* const InvNames[] = { TEXT("mStorageInventory"), TEXT("mFuelInventory"), TEXT("mInputInventory") };
 				const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-				// fuel generators within 15 m win over storages at any distance
-				for (TActorIterator<AFGBuildableGeneratorFuel> It(World); It; ++It)
+				double BestDist = 1000.0;
+				for (TActorIterator<AFGBuildable> It(World); It; ++It)
 				{
 					if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-					const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-					if (D < 1500.f)
+					const double D = FVector::Dist((*It)->GetActorLocation(), Center);
+					if (D >= BestDist) continue;
+					for (const TCHAR* Name : InvNames)
 					{
-						// NEVER call GetFuelInventory()/PropInv here: virtuals on generator
-						// subclasses AV-crash with our older headers. Components are safe.
-						TArray<UFGInventoryComponent*> Invs;
-						(*It)->GetComponents<UFGInventoryComponent>(Invs);
-						for (UFGInventoryComponent* I : Invs)
+						const FObjectProperty* InvProp = FindFProperty<FObjectProperty>((*It)->GetClass(), Name);
+						UFGInventoryComponent* Found = InvProp ? Cast<UFGInventoryComponent>(InvProp->GetObjectPropertyValue_InContainer(*It)) : nullptr;
+						if (Found)
 						{
-							if (I) { TargetInv = I; break; }
+							TargetInv = Found;
+							BestDist = D;
+							break;
 						}
-						if (TargetInv) break;
 					}
 				}
-			}
-			if (bStorage)
-			{
 				if (!TargetInv)
 				{
-					const FVector Center(NX * 100.0, NY * 100.0, NZ * 100.0);
-					float BestDist = TNumericLimits<float>::Max();
-					for (TActorIterator<AFGBuildableStorage> It(World); It; ++It)
-					{
-						if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-						const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-						// GetStorageInventory()/PropInv AV with older headers: components only.
-						UFGInventoryComponent* SI = nullptr;
-						{
-							TArray<UFGInventoryComponent*> Invs;
-							(*It)->GetComponents<UFGInventoryComponent>(Invs);
-							for (UFGInventoryComponent* I : Invs) { if (I) { SI = I; break; } }
-						}
-						if (D < BestDist && SI)
-						{
-							BestDist = D;
-							TargetInv = SI;
-						}
-					}
-					if (!TargetInv)
-					{
-						// generators: fill the fuel inventory when pointing at one
-						for (TActorIterator<AFGBuildableGeneratorFuel> It(World); It; ++It)
-						{
-							if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-							const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-								if (D < 3000.f)
-								{
-									TArray<UFGInventoryComponent*> Invs;
-									(*It)->GetComponents<UFGInventoryComponent>(Invs);
-									for (UFGInventoryComponent* I : Invs)
-									{
-										if (I) { TargetInv = I; break; }
-									}
-									if (TargetInv) break;
-								}
-						}
-					}
-					if (!TargetInv)
-					{
-						APlayerController* PC0 = World->GetFirstPlayerController();
-						AFGCharacterPlayer* Ch0 = PC0 ? Cast<AFGCharacterPlayer>(PC0->GetPawn()) : nullptr;
-						if (Ch0) TargetInv = Ch0->GetInventory(); // fell back to player inventory, caller can move it via UI/belt
-					}
+					Result = TEXT("{\"error\":\"no storage, fuel generator or production machine within 10 m of storage_x/y/z\"}");
+					return;
+				}
+				bool bAllowed = false;
+				for (int32 i = 0; i < TargetInv->GetSizeLinear() && !bAllowed; ++i)
+				{
+					bAllowed = TargetInv->IsItemAllowed(Desc, i);
+				}
+				if (Count > 0 && !bAllowed)
+				{
+					const AActor* Owner = TargetInv->GetOwner();
+					Result = FString::Printf(TEXT("{\"error\":\"%s does not take %s (a production machine needs a recipe that uses it)\"}"),
+						Owner ? *Owner->GetClass()->GetName() : TEXT("target"), *UFGItemDescriptor::GetItemName(Desc).ToString());
+					return;
 				}
 			}
 			else
@@ -3456,7 +3415,7 @@ FString FMcpTools::GetToolsListJson()
 )json";
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
-	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
+	{"name":"give_item","description":"Give items to the player inventory, or into the storage, fuel generator or production machine (its inputs) nearest to storage_x/y/z, within 10 m. Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_lift","description":"Build a conveyor lift from the OUTPUT connector near from_* (machine, storage or belt end). End it either with height (meters, whole numbers 4 to 48, negative goes down; top_yaw sets the world direction of the far end) or at the INPUT connector near to_*, which must face the lift from 1 to 3 m away (the lift stands about 3 m out from the output). Returns both ends with positions and whether they are connected; carry on with build_belt from 'out'. Args: from_x,from_y,from_z, height or to_x,to_y,to_z, top_yaw (deg), radius_m (default 2), query (default 'Conveyor Lift Mk.1'), dry_run (bool).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"height":{"type":"number"},"top_yaw":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z"]}},
