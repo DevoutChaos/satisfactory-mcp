@@ -1447,6 +1447,50 @@ namespace
 		return {false, Result};
 	}
 
+	// Rotate a placed hologram to an absolute yaw (degrees). Scroll input only changes
+	// a stored value: the game turns it into a rotation during the next placement pass,
+	// so every change must be followed by Place(). Snapping can quantize the angle, so
+	// measure the outcome and correct it instead of assuming a step size.
+	// Returns true when the hologram ends up within 1 degree of the requested yaw.
+	bool RotateHologramTo(AFGHologram* H, double TargetYaw, TFunctionRef<void()> Place)
+	{
+		auto Remaining = [H, TargetYaw]() -> double
+		{
+			return FMath::UnwindDegrees(TargetYaw - static_cast<double>(H->GetActorRotation().Yaw));
+		};
+		int32 BestScroll = H->GetScrollRotateValue();
+		double BestError = FMath::Abs(Remaining());
+		for (int32 Attempt = 0; Attempt < 4 && BestError > 1.0; ++Attempt)
+		{
+			const int32 Delta = FMath::RoundToInt32(Remaining());
+			if (Delta == 0) break;
+			H->SetScrollRotateValue(H->GetScrollRotateValue() + Delta);
+			Place();
+			const double Error = FMath::Abs(Remaining());
+			if (Error < BestError)
+			{
+				BestError = Error;
+				BestScroll = H->GetScrollRotateValue();
+			}
+		}
+		// An attempt may have overshot: finish on the closest angle found.
+		if (H->GetScrollRotateValue() != BestScroll)
+		{
+			H->SetScrollRotateValue(BestScroll);
+			Place();
+		}
+		return FMath::Abs(Remaining()) <= 1.0;
+	}
+
+	// Tell the caller which yaw the hologram really had, so a snapped or refused
+	// rotation is visible instead of silent.
+	void AppendYawInfo(FString& Json, double RequestedYaw, double HologramYaw, bool bMatched)
+	{
+		if (!Json.EndsWith(TEXT("}"))) return;
+		Json = Json.Left(Json.Len() - 1) + FString::Printf(TEXT(",\"yawRequested\":%.1f,\"yawPlaced\":%.1f,\"yawMatched\":%s}"),
+			RequestedYaw, HologramYaw, bMatched ? TEXT("true") : TEXT("false"));
+	}
+
 	FMcpToolResult ToolBuild(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Query;
@@ -1459,7 +1503,8 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"arguments x,y,z (meters) required\"}")};
 		}
-		Args->TryGetNumberField(TEXT("yaw"), Yaw);
+		// No yaw given: leave the rotation the game picks (e.g. aligned to a foundation).
+		const bool bYaw = Args->TryGetNumberField(TEXT("yaw"), Yaw);
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
@@ -1481,7 +1526,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYaw, bFlat, FlatZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1552,7 +1597,9 @@ namespace
 					H->SetHologramLocationAndRotation(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
+					const bool bYawMatched = bYaw && RotateHologramTo(H, Yaw, [H, &NodeHit]() { H->UpdateHologramPlacement(NodeHit); });
 					const FVector HL = H->GetActorLocation();
+					const double HoloYaw = H->GetActorRotation().Yaw;
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
 					if (Result.StartsWith(TEXT("{\"built\"")))
 					{
@@ -1565,6 +1612,7 @@ namespace
 							BestNode->GetActorLocation().X / 100.0, BestNode->GetActorLocation().Y / 100.0, BestNode->GetActorLocation().Z / 100.0,
 							HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0);
 					}
+					if (bYaw) AppendYawInfo(Result, Yaw, HoloYaw, bYawMatched);
 					return;
 				}
 			}
@@ -1586,30 +1634,27 @@ namespace
 				}
 			}
 
+			if (!bRealHit)
+			{
+				PlaceHit = MakePointHit(Target, nullptr, FVector::UpVector);
+			}
+
 			// One placement pass: game code does snapping, grid alignment and ground adjust.
-			if (bRealHit)
+			// flat_z: then force the hologram onto one absolute plane (level floors regardless of terrain).
+			auto Place = [H, &PlaceHit, &Target, bFlat, FlatZ]()
 			{
 				H->UpdateHologramPlacement(PlaceHit);
-			}
-			else
+				if (bFlat)
+				{
+					const FVector FlatLoc(Target.X, Target.Y, FlatZ * 100.0);
+					H->SetHologramLocationAndRotation(MakePointHit(FlatLoc, nullptr, FVector::UpVector));
+					H->SetActorLocation(FlatLoc);
+				}
+			};
+			Place();
+			if (bYaw)
 			{
-				H->UpdateHologramPlacement(MakePointHit(Target, nullptr, FVector::UpVector));
-			}
-
-			// Apply the requested yaw through the build gun's own rotation input.
-			const float CurYaw = H->GetActorRotation().Yaw;
-			const int32 YawDiff = FMath::RoundToInt(FMath::UnwindDegrees(Yaw - CurYaw));
-			if (YawDiff != 0)
-			{
-				H->ScrollRotate(YawDiff, 1);
-			}
-
-			// flat_z: force the hologram onto one absolute plane (level floors regardless of terrain).
-			if (bFlat)
-			{
-				const FVector FlatLoc(Target.X, Target.Y, FlatZ * 100.0);
-				H->SetHologramLocationAndRotation(MakePointHit(FlatLoc, nullptr, FVector::UpVector));
-				H->SetActorLocation(FlatLoc);
+				RotateHologramTo(H, Yaw, Place);
 			}
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
@@ -1653,10 +1698,16 @@ namespace
 				}
 			}
 
+			// Measured last: snapping onto a belt or pipe above decides the final angle.
+			const double HoloYaw = H->GetActorRotation().Yaw;
 			Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
 			if (Result.StartsWith(TEXT("{\"built\"")))
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\"}"), *ProductName);
+			}
+			if (bYaw)
+			{
+				AppendYawInfo(Result, Yaw, HoloYaw, FMath::Abs(FMath::UnwindDegrees(Yaw - HoloYaw)) <= 1.0);
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -3147,7 +3198,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
