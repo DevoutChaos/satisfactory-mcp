@@ -973,7 +973,8 @@ namespace
 	// recipe whose product is a build descriptor with a hologram class.
 	bool ResolveBuildRecipe(const FString& Query, TSubclassOf<UFGRecipe>& OutRecipe, FString& OutProduct, TArray<FString>& Near)
 	{
-		const FString Q = LowerUnicode(Query);
+		// The game writes "Mk.1"; accept "Mk1" as well by ignoring dots on both sides.
+		const FString Q = LowerUnicode(Query).Replace(TEXT("."), TEXT(""));
 		UClass* RecipeBase = UFGRecipe::StaticClass();
 		TSubclassOf<UFGRecipe> Partial = nullptr;
 		for (TObjectIterator<UClass> It; It; ++It)
@@ -989,7 +990,7 @@ namespace
 				UClass* PCls = P.ItemClass;
 				if (!PCls || !PCls->IsChildOf(UFGBuildDescriptor::StaticClass())) continue;
 				if (!UFGBuildDescriptor::GetHologramClass(TSubclassOf<UFGBuildDescriptor>(PCls))) continue;
-				const FString Disp = LowerUnicode(UFGItemDescriptor::GetItemName(PCls).ToString());
+				const FString Disp = LowerUnicode(UFGItemDescriptor::GetItemName(PCls).ToString()).Replace(TEXT("."), TEXT(""));
 				const FString CName = LowerUnicode(PCls->GetName());
 				if (Disp == Q || CName == Q)
 				{
@@ -1032,8 +1033,9 @@ namespace
 
 	// Validate + construct + reconcile build cost against the player inventory.
 	// Destroys the hologram on every path. Returns a JSON result string.
-	FString FinishHoloBuild(AFGHologram* H, UWorld* World, const FString& Label, bool bDryRun = false)
+	FString FinishHoloBuild(AFGHologram* H, UWorld* World, const FString& Label, bool bDryRun = false, AActor** OutBuilt = nullptr)
 	{
+		if (OutBuilt) *OutBuilt = nullptr;
 		if (!H) return FString::Printf(TEXT("{\"error\":\"%s: hologram spawn failed\"}"), *Label);
 
 		APlayerController* PC = World->GetFirstPlayerController();
@@ -1234,6 +1236,7 @@ namespace
 		}
 
 		const bool bHasBuilt = Built && IsValid(Built);
+		if (OutBuilt && bHasBuilt) *OutBuilt = Built;
 		const FVector Loc = bHasBuilt ? Built->GetActorLocation() : HoloPos;
 		const FString Cls = bHasBuilt ? Built->GetClass()->GetName() : TEXT("lightweight-instance");
 		return FString::Printf(TEXT("{\"built\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"yaw\":%.0f,\"children\":%d,\"extraCostDeducted\":%d}"),
@@ -1922,115 +1925,157 @@ namespace
 				}
 			}
 
-			const FVector P0 = OutConn->GetComponentLocation();
-			AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
-			if (!H)
-			{
-				Result = FString::Printf(TEXT("{\"error\":\"belt hologram spawn failed for recipe %s\"}"), *Recipe->GetName());
-				return;
-			}
-			if (!H->HasActorBegunPlay())
-			{
-				H->DispatchBeginPlay();
-			}
-
-			const FHitResult HitFrom = MakePointHit(P0, OutConn->GetOuterBuildable(), OutConn->GetForwardVector());
-			const FHitResult HitTo = InConn
-				? MakePointHit(InConn->GetComponentLocation(), InConn->GetOuterBuildable(), InConn->GetForwardVector())
-				: MakePointHit(B, nullptr, FVector(0.f, 0.f, 1.f));
-
-			// Native build modes: read mBuildModeStraight / mBuildModeCurve off the
-			// hologram (blueprint classes, names not hardcoded) and override.
+			// A conveyor belt only ever has two ends, so a run through via points is one
+			// belt per leg: each leg ends on a pole at the via point, and the next leg
+			// starts from the output end of the belt just built.
 			FString ModeNote;
-			if (!BeltMode.IsEmpty())
+			auto LayLeg = [&](UFGFactoryConnectionComponent* StartConn, UFGFactoryConnectionComponent* EndConn, const FVector& EndPos, AActor*& OutBelt) -> FString
 			{
-				const bool bCurve = BeltMode.Equals(TEXT("curve"), ESearchCase::IgnoreCase);
-				const FName PropName(bCurve ? TEXT("mBuildModeCurve") : TEXT("mBuildModeStraight"));
-				UClass* ModeCls = nullptr;
-				for (UClass* C = H->GetClass(); C && !ModeCls; C = C->GetSuperClass())
+				OutBelt = nullptr;
+				const FVector P0 = StartConn->GetComponentLocation();
+				AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
+				if (!H)
 				{
-					if (FClassProperty* CP = FindFProperty<FClassProperty>(C, PropName))
-					{
-						ModeCls = Cast<UClass>(CP->GetObjectPropertyValue_InContainer(H));
-					}
+					return FString::Printf(TEXT("{\"error\":\"belt hologram spawn failed for recipe %s\"}"), *Recipe->GetName());
 				}
-				if (ModeCls)
-				{
-					H->SetBuildModeOverride(ModeCls);
-					ModeNote = bCurve ? TEXT("curve") : TEXT("straight");
-				}
-				else
-				{
-					ModeNote = FString::Printf(TEXT("mode '%s' unavailable"), *BeltMode);
-				}
-			}
-
-			// Simulate the player: aim at the output connector (hologram snaps), click,
-			// then keep aiming at the input connector and clicking until the spline
-			// hologram reports its placement as finished. The game routes the spline
-			// (bends, inclines, support poles) and connects both ends in Construct.
-			H->UpdateHologramPlacement(HitFrom);
-			for (const FVector& VP : ViaPts)
-			{
-				H->UpdateHologramPlacement(MakePointHit(VP, nullptr, FVector(0.f, 0.f, 1.f)));
-				H->DoMultiStepPlacement(true);
-			}
-			bool bDone = false;
-			for (int32 i = 0; i < MaxSteps && !bDone; ++i)
-			{
-				if (H->DoMultiStepPlacement(true))
-				{
-					bDone = true;
-					break;
-				}
-				H->UpdateHologramPlacement(HitTo);
-				// Same trick as FinishHoloBuild: the game keeps FGCDInitializing on
-				// the list until the hologram ticks a few times; pump its Tick() so
-				// multi-step placement can actually finish within one synchronous call.
 				if (!H->HasActorBegunPlay())
 				{
 					H->DispatchBeginPlay();
 				}
-				for (int32 t = 0; t < 20 && !bDone; ++t)
+
+				const FHitResult HitFrom = MakePointHit(P0, StartConn->GetOuterBuildable(), StartConn->GetForwardVector());
+				const FHitResult HitTo = EndConn
+					? MakePointHit(EndConn->GetComponentLocation(), EndConn->GetOuterBuildable(), EndConn->GetForwardVector())
+					: MakePointHit(EndPos, nullptr, FVector(0.f, 0.f, 1.f));
+
+				// Native build modes: read mBuildModeStraight / mBuildModeCurve off the
+				// hologram (blueprint classes, names not hardcoded) and override.
+				if (!BeltMode.IsEmpty())
 				{
-					H->Tick(0.05f);
+					const bool bCurve = BeltMode.Equals(TEXT("curve"), ESearchCase::IgnoreCase);
+					const FName PropName(bCurve ? TEXT("mBuildModeCurve") : TEXT("mBuildModeStraight"));
+					UClass* ModeCls = nullptr;
+					for (UClass* C = H->GetClass(); C && !ModeCls; C = C->GetSuperClass())
+					{
+						if (FClassProperty* CP = FindFProperty<FClassProperty>(C, PropName))
+						{
+							ModeCls = Cast<UClass>(CP->GetObjectPropertyValue_InContainer(H));
+						}
+					}
+					if (ModeCls)
+					{
+						H->SetBuildModeOverride(ModeCls);
+						ModeNote = bCurve ? TEXT("curve") : TEXT("straight");
+					}
+					else
+					{
+						ModeNote = FString::Printf(TEXT("mode '%s' unavailable"), *BeltMode);
+					}
+				}
+
+				// Simulate the player: aim at the output connector (hologram snaps), click,
+				// then keep aiming at the input connector and clicking until the spline
+				// hologram reports its placement as finished. The game routes the spline
+				// (bends, inclines, support poles) and connects both ends in Construct.
+				H->UpdateHologramPlacement(HitFrom);
+				bool bDone = false;
+				for (int32 i = 0; i < MaxSteps && !bDone; ++i)
+				{
 					if (H->DoMultiStepPlacement(true))
 					{
 						bDone = true;
 						break;
 					}
 					H->UpdateHologramPlacement(HitTo);
-				}
-			}
-			if (!bDone)
-			{
-				// Dry-run parity: if the only remaining disqualifiers are init/soft,
-				// let FinishHoloBuild's dry path report validity instead of failing.
-				bool bSoftOnly = true;
-				TArray<TSubclassOf<UFGConstructDisqualifier>> DqBelt;
-				H->GetConstructDisqualifiers(DqBelt);
-				for (TSubclassOf<UFGConstructDisqualifier> D : DqBelt)
-				{
-					if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+					// Same trick as FinishHoloBuild: the game keeps FGCDInitializing on
+					// the list until the hologram ticks a few times; pump its Tick() so
+					// multi-step placement can actually finish within one synchronous call.
+					if (!H->HasActorBegunPlay())
 					{
-						bSoftOnly = false;
-						break;
+						H->DispatchBeginPlay();
+					}
+					for (int32 t = 0; t < 20 && !bDone; ++t)
+					{
+						H->Tick(0.05f);
+						if (H->DoMultiStepPlacement(true))
+						{
+							bDone = true;
+							break;
+						}
+						H->UpdateHologramPlacement(HitTo);
 					}
 				}
-				if (!(bDry && bSoftOnly))
+				if (!bDone)
 				{
-					const FString Dq = HoloDisqualifierText(H);
-					H->Destroy();
-					Result = FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\"}"), *Dq);
+					// Dry-run parity: if the only remaining disqualifiers are init/soft,
+					// let FinishHoloBuild's dry path report validity instead of failing.
+					bool bSoftOnly = true;
+					TArray<TSubclassOf<UFGConstructDisqualifier>> DqBelt;
+					H->GetConstructDisqualifiers(DqBelt);
+					for (TSubclassOf<UFGConstructDisqualifier> D : DqBelt)
+					{
+						if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+						{
+							bSoftOnly = false;
+							break;
+						}
+					}
+					if (!(bDry && bSoftOnly))
+					{
+						const FString Dq = HoloDisqualifierText(H);
+						H->Destroy();
+						return FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\"}"), *Dq);
+					}
+				}
+
+				return FinishHoloBuild(H, World, TEXT("build_belt"), bDry, &OutBelt);
+			};
+
+			const int32 LegCount = ViaPts.Num() + 1;
+			UFGFactoryConnectionComponent* LegStart = OutConn;
+			for (int32 Leg = 0; Leg < LegCount; ++Leg)
+			{
+				const bool bLastLeg = Leg == LegCount - 1;
+				AActor* Belt = nullptr;
+				Result = LayLeg(LegStart, bLastLeg ? InConn : nullptr, bLastLeg ? B : ViaPts[Leg], Belt);
+				if (bDry)
+				{
+					// Later legs start from a belt that does not exist yet, so a dry run
+					// can only check the first one. Say so instead of implying a full check.
+					if (LegCount > 1)
+					{
+						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsChecked\":1}"), LegCount);
+					}
 					return;
 				}
+				UFGFactoryConnectionComponent* NextStart = nullptr;
+				const bool bLegBuilt = Result.StartsWith(TEXT("{\"built\""));
+				if (bLegBuilt && !bLastLeg && Belt)
+				{
+					TArray<UFGFactoryConnectionComponent*> Ends;
+					Belt->GetComponents<UFGFactoryConnectionComponent>(Ends);
+					for (UFGFactoryConnectionComponent* E : Ends)
+					{
+						if (E && E->GetDirection() == EFactoryConnectionDirection::FCD_OUTPUT) { NextStart = E; break; }
+					}
+				}
+				if (!bLegBuilt || (!bLastLeg && !NextStart))
+				{
+					if (bLegBuilt)
+					{
+						Result = TEXT("{\"error\":\"built this leg but found no output end to continue from\"}");
+					}
+					if (LegCount > 1)
+					{
+						// Earlier legs stay in the world; report them so the caller can
+						// continue from there or dismantle them.
+						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsBuilt\":%d}"), LegCount, Leg + (bLegBuilt ? 1 : 0));
+					}
+					return;
+				}
+				LegStart = NextStart;
 			}
-
-			Result = FinishHoloBuild(H, World, TEXT("build_belt"), bDry);
-			if (Result.StartsWith(TEXT("{\"built\"")))
-			{
-				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
-			}
+			Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), LegCount, *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3199,7 +3244,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
