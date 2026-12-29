@@ -2216,30 +2216,50 @@ namespace
 				return;
 			}
 
-			// Second end.
+			// Second end. The game takes its height from the player's view, so set it here.
+			const FVector Base = H->GetActorLocation();
+			double TopZ = Height * 100.0;
+			double WorldTopYaw = TopYaw;
+			int32 FreeEnd = INDEX_NONE;
 			if (To)
 			{
-				H->UpdateHologramPlacement(MakePointHit(To->GetComponentLocation(), To->GetOuterBuildable(), To->GetForwardVector()));
-				if (Snaps() < 2)
+				// Accept only what would line up by hand: the input faces the lift, sits
+				// 1 to 3 m from it, and is within the lift's height range.
+				const FVector D = Base - To->GetComponentLocation();
+				const FVector Fwd = To->GetForwardVector();
+				const double Ahead = D.X * Fwd.X + D.Y * Fwd.Y;
+				const double Side = FMath::Abs(D.X * Fwd.Y - D.Y * Fwd.X);
+				TopZ = -D.Z;
+				WorldTopYaw = (-Fwd).Rotation().Yaw;
+				for (int32 i = 0; i < 2; ++i)
 				{
-					Fail(TEXT("the lift did not snap to the input; it must be in line with the lift, 4 to 48 m above or below"));
+					if (!SnapProp->GetObjectPropertyValue_InContainer(H, i)) { FreeEnd = i; break; }
+				}
+				if (To->IsConnected() || FreeEnd == INDEX_NONE)
+				{
+					Fail(TEXT("the input is already connected"));
+					return;
+				}
+				if (Ahead < 95.0 || Ahead > 305.0 || Side > 10.0 || FMath::Abs(TopZ) < 395.0 || FMath::Abs(TopZ) > 4805.0)
+				{
+					Fail(TEXT("the input is not in line: it must face the lift from 1 to 3 m away, 4 to 48 m above or below its start"));
 					return;
 				}
 			}
-			else
+			H->UpdateHologramPlacement(MakePointHit(Base + FVector(0.0, 0.0, TopZ), nullptr, FVector::UpVector));
+			FTransform* Top = TopProp->ContainerPtrToValuePtr<FTransform>(H);
+			Top->SetTranslation(FVector(0.0, 0.0, TopZ));
+			if (To || bTopYaw)
 			{
-				// The game takes the free end's height from the player's view, so set it.
-				H->UpdateHologramPlacement(MakePointHit(H->GetActorLocation() + FVector(0.0, 0.0, Height * 100.0), nullptr, FVector::UpVector));
-				FTransform* Top = TopProp->ContainerPtrToValuePtr<FTransform>(H);
-				Top->SetTranslation(FVector(0.0, 0.0, Height * 100.0));
-				if (bTopYaw)
-				{
-					Top->SetRotation(FRotator(0.0, TopYaw - H->GetActorRotation().Yaw, 0.0).Quaternion());
-				}
-				if (UFunction* Refresh = H->FindFunction(TEXT("OnRep_TopTransform")))
-				{
-					H->ProcessEvent(Refresh, nullptr);
-				}
+				Top->SetRotation(FRotator(0.0, WorldTopYaw - H->GetActorRotation().Yaw, 0.0).Quaternion());
+			}
+			if (To)
+			{
+				SnapProp->SetObjectPropertyValue_InContainer(H, To, FreeEnd);
+			}
+			if (UFunction* Refresh = H->FindFunction(TEXT("OnRep_TopTransform")))
+			{
+				H->ProcessEvent(Refresh, nullptr);
 			}
 			for (int32 i = 0; i < 5 && !bDone; ++i)
 			{
@@ -3439,7 +3459,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
-	{"name":"build_lift","description":"Build a conveyor lift from the OUTPUT connector near from_* (machine, storage or belt end). End it either with height (meters, whole numbers 4 to 48, negative goes down; top_yaw sets the world direction of the far end) or at the INPUT connector near to_*, which must be in line with the lift. Returns both ends with positions and whether they are connected; carry on with build_belt from 'out'. Args: from_x,from_y,from_z, height or to_x,to_y,to_z, top_yaw (deg), radius_m (default 2), query (default 'Conveyor Lift Mk.1'), dry_run (bool).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"height":{"type":"number"},"top_yaw":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z"]}},
+	{"name":"build_lift","description":"Build a conveyor lift from the OUTPUT connector near from_* (machine, storage or belt end). End it either with height (meters, whole numbers 4 to 48, negative goes down; top_yaw sets the world direction of the far end) or at the INPUT connector near to_*, which must face the lift from 1 to 3 m away (the lift stands about 3 m out from the output). Returns both ends with positions and whether they are connected; carry on with build_belt from 'out'. Args: from_x,from_y,from_z, height or to_x,to_y,to_z, top_yaw (deg), radius_m (default 2), query (default 'Conveyor Lift Mk.1'), dry_run (bool).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"height":{"type":"number"},"top_yaw":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
