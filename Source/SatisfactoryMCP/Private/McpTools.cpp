@@ -40,6 +40,8 @@
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
 #include "Hologram/FGWireHologram.h"
+#include "Hologram/FGConveyorLiftHologram.h"
+#include "Buildables/FGBuildableConveyorLift.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "FGConstructDisqualifier.h"
 
@@ -1985,7 +1987,15 @@ namespace
 				{
 					const ESplineHologramBuildStep Before = Spline ? Spline->GetCurrentBuildStep() : ESplineHologramBuildStep::SHBS_FindStart;
 					if (H->DoMultiStepPlacement(true)) return true;
-					return Spline && Spline->GetCurrentBuildStep() == Before && H->DoMultiStepPlacement(false);
+					if (Spline && Spline->GetCurrentBuildStep() == Before && H->DoMultiStepPlacement(false)) return true;
+					if (Spline && Spline->GetCurrentBuildStep() == ESplineHologramBuildStep::SHBS_AdjustPole)
+					{
+						// The end pole is down. Finish here: aiming again in this step follows
+						// the player's view and stretches the pole to its full height.
+						H->DoMultiStepPlacement(false);
+						return true;
+					}
+					return false;
 				};
 				bool bDone = false;
 				for (int32 i = 0; i < MaxSteps && !bDone; ++i)
@@ -2089,6 +2099,177 @@ namespace
 				LegStart = NextStart;
 			}
 			Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), LegCount, *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// Conveyor lift from a machine or belt output, either up/down by a height or to an
+	// input connector above or below it.
+	FMcpToolResult ToolBuildLift(const TSharedPtr<FJsonObject>& Args)
+	{
+		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0, Height = 0, TopYaw = 0, Radius = 2.0;
+		if (!Args->TryGetNumberField(TEXT("from_x"), FX) || !Args->TryGetNumberField(TEXT("from_y"), FY) || !Args->TryGetNumberField(TEXT("from_z"), FZ))
+		{
+			return {true, TEXT("{\"error\":\"from_x,from_y,from_z (meters) required\"}")};
+		}
+		const bool bTo = Args->TryGetNumberField(TEXT("to_x"), TX) && Args->TryGetNumberField(TEXT("to_y"), TY) && Args->TryGetNumberField(TEXT("to_z"), TZ);
+		const bool bHeight = Args->TryGetNumberField(TEXT("height"), Height);
+		if (bTo == bHeight)
+		{
+			return {true, TEXT("{\"error\":\"give either height or to_x,to_y,to_z\"}")};
+		}
+		// The game builds lifts in 1 m steps between 4 and 48 m.
+		Height = FMath::RoundToDouble(Height);
+		if (bHeight && (FMath::Abs(Height) < 4.0 || FMath::Abs(Height) > 48.0))
+		{
+			return {true, TEXT("{\"error\":\"height must be 4 to 48 m, or -4 to -48 to go down\"}")};
+		}
+		const bool bTopYaw = Args->TryGetNumberField(TEXT("top_yaw"), TopYaw);
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		FString Query = TEXT("Conveyor Lift Mk.1");
+		Args->TryGetStringField(TEXT("query"), Query);
+		bool bDry = false;
+		Args->TryGetBoolField(TEXT("dry_run"), bDry);
+
+		UWorld* World = GetGameWorld();
+		if (!World)
+		{
+			return {true, TEXT("{\"error\":\"no active game world\"}")};
+		}
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			FString FromInfo, ToInfo;
+			UFGFactoryConnectionComponent* From = FindConnectorNear(World, FVector(FX, FY, FZ) * 100.0, Radius * 100.0, true, FromInfo);
+			UFGFactoryConnectionComponent* To = bTo ? FindConnectorNear(World, FVector(TX, TY, TZ) * 100.0, Radius * 100.0, false, ToInfo) : nullptr;
+			if (!From || (bTo && !To))
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"connector not found\",\"fromOutput\":%s,\"toInput\":%s}"),
+					From ? *FromInfo : TEXT("null"), To ? *ToInfo : TEXT("null"));
+				return;
+			}
+
+			TSubclassOf<UFGRecipe> Recipe = nullptr;
+			FString ProductName;
+			TArray<FString> Near;
+			if (!ResolveBuildRecipe(Query, Recipe, ProductName, Near))
+			{
+				Result = TEXT("{\"error\":\"no lift recipe matched\"}");
+				return;
+			}
+
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			const FVector P0 = From->GetComponentLocation();
+			AFGHologram* Spawned = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
+			AFGConveyorLiftHologram* H = Cast<AFGConveyorLiftHologram>(Spawned);
+			// These are private to the hologram but reflected, so read them by name.
+			FStructProperty* TopProp = H ? FindFProperty<FStructProperty>(H->GetClass(), TEXT("mTopTransform")) : nullptr;
+			FIntProperty* IdxProp = H ? FindFProperty<FIntProperty>(H->GetClass(), TEXT("mActivePointIdx")) : nullptr;
+			FObjectProperty* SnapProp = H ? FindFProperty<FObjectProperty>(H->GetClass(), TEXT("mSnappedConnectionComponents")) : nullptr;
+			if (!H || !TopProp || !IdxProp || !SnapProp || SnapProp->ArrayDim < 2)
+			{
+				if (Spawned) Spawned->Destroy();
+				Result = FString::Printf(TEXT("{\"error\":\"'%s' is not a usable conveyor lift\"}"), *ProductName);
+				return;
+			}
+			if (!H->HasActorBegunPlay())
+			{
+				H->DispatchBeginPlay();
+			}
+			auto Snaps = [&]() -> int32
+			{
+				int32 N = 0;
+				for (int32 i = 0; i < 2; ++i)
+				{
+					if (SnapProp->GetObjectPropertyValue_InContainer(H, i)) ++N;
+				}
+				return N;
+			};
+			auto Fail = [&](const TCHAR* Why)
+			{
+				const FVector L = H->GetActorLocation() / 100.0;
+				const FString Dq = HoloDisqualifierText(H);
+				H->Destroy();
+				Result = FString::Printf(TEXT("{\"error\":\"%s\",\"reasons\":\"%s\",\"liftAt\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}}"), Why, *Dq, L.X, L.Y, L.Z);
+			};
+
+			// First click: fix the bottom end on the output connector.
+			const FHitResult HitFrom = MakePointHit(P0, From->GetOuterBuildable(), From->GetForwardVector());
+			H->UpdateHologramPlacement(HitFrom);
+			bool bDone = false;
+			for (int32 i = 0; i < 40 && !bDone && IdxProp->GetPropertyValue_InContainer(H) < 1; ++i)
+			{
+				bDone = H->DoMultiStepPlacement(false);
+				if (bDone || IdxProp->GetPropertyValue_InContainer(H) >= 1) break;
+				H->Tick(0.05f);
+				H->UpdateHologramPlacement(HitFrom);
+			}
+			if (!bDone && IdxProp->GetPropertyValue_InContainer(H) < 1)
+			{
+				Fail(TEXT("could not place the first end of the lift"));
+				return;
+			}
+			if (Snaps() < 1)
+			{
+				Fail(TEXT("the lift did not snap to the output"));
+				return;
+			}
+
+			// Second end.
+			if (To)
+			{
+				H->UpdateHologramPlacement(MakePointHit(To->GetComponentLocation(), To->GetOuterBuildable(), To->GetForwardVector()));
+				if (Snaps() < 2)
+				{
+					Fail(TEXT("the lift did not snap to the input; it must be in line with the lift, 4 to 48 m above or below"));
+					return;
+				}
+			}
+			else
+			{
+				// The game takes the free end's height from the player's view, so set it.
+				H->UpdateHologramPlacement(MakePointHit(H->GetActorLocation() + FVector(0.0, 0.0, Height * 100.0), nullptr, FVector::UpVector));
+				FTransform* Top = TopProp->ContainerPtrToValuePtr<FTransform>(H);
+				Top->SetTranslation(FVector(0.0, 0.0, Height * 100.0));
+				if (bTopYaw)
+				{
+					Top->SetRotation(FRotator(0.0, TopYaw - H->GetActorRotation().Yaw, 0.0).Quaternion());
+				}
+				if (UFunction* Refresh = H->FindFunction(TEXT("OnRep_TopTransform")))
+				{
+					H->ProcessEvent(Refresh, nullptr);
+				}
+			}
+			for (int32 i = 0; i < 5 && !bDone; ++i)
+			{
+				bDone = H->DoMultiStepPlacement(false);
+			}
+			if (!bDone)
+			{
+				Fail(TEXT("lift placement did not complete"));
+				return;
+			}
+
+			const double Built_m = H->GetHeight() / 100.0;
+			AActor* Built = nullptr;
+			Result = FinishHoloBuild(H, World, TEXT("build_lift"), bDry, &Built);
+			if (Result.StartsWith(TEXT("{\"error\""))) return;
+			FString Ends;
+			if (const AFGBuildableConveyorLift* Lift = Cast<AFGBuildableConveyorLift>(Built))
+			{
+				const UFGFactoryConnectionComponent* In = Lift->GetConnection0();
+				const UFGFactoryConnectionComponent* Out = Lift->GetConnection1();
+				if (In && Out)
+				{
+					const FVector I = In->GetComponentLocation() / 100.0;
+					const FVector O = Out->GetComponentLocation() / 100.0;
+					Ends = FString::Printf(TEXT(",\"in\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"connected\":%s},\"out\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"yaw\":%.0f,\"connected\":%s}"),
+						I.X, I.Y, I.Z, In->IsConnected() ? TEXT("true") : TEXT("false"),
+						O.X, O.Y, O.Z, Out->GetComponentRotation().Yaw, Out->IsConnected() ? TEXT("true") : TEXT("false"));
+				}
+			}
+			Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"height\":%.1f%s}"), *ProductName, Built_m, *Ends);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3258,6 +3439,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_lift","description":"Build a conveyor lift from the OUTPUT connector near from_* (machine, storage or belt end). End it either with height (meters, whole numbers 4 to 48, negative goes down; top_yaw sets the world direction of the far end) or at the INPUT connector near to_*, which must be in line with the lift. Returns both ends with positions and whether they are connected; carry on with build_belt from 'out'. Args: from_x,from_y,from_z, height or to_x,to_y,to_z, top_yaw (deg), radius_m (default 2), query (default 'Conveyor Lift Mk.1'), dry_run (bool).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"height":{"type":"number"},"top_yaw":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
@@ -3347,6 +3529,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("build_belt"))
 	{
 		return ToolBuildBelt(Args);
+	}
+	if (ToolName == TEXT("build_lift"))
+	{
+		return ToolBuildLift(Args);
 	}
 	if (ToolName == TEXT("power_check"))
 		return ToolPowerCheck(Args);
