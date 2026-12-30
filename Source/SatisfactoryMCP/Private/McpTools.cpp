@@ -94,6 +94,18 @@ namespace
 		return Done->load();
 	}
 
+	// Let the game run a few frames, so that what was just built is fully registered.
+	// Call it from the request thread, never from the game thread.
+	void WaitGameFrames(uint64 Frames, float TimeoutSec = 2.f)
+	{
+		const uint64 Target = GFrameCounter + Frames;
+		const double Start = FPlatformTime::Seconds();
+		while (GFrameCounter < Target && FPlatformTime::Seconds() - Start < TimeoutSec)
+		{
+			FPlatformProcess::Sleep(0.005f);
+		}
+	}
+
 	TSharedPtr<FJsonObject> ParseArgs(const FString& ArgsJson)
 	{
 		if (ArgsJson.IsEmpty())
@@ -1850,12 +1862,25 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, FX, FY, FZ, TX, TY, TZ, Radius, &BeltQuery, &BeltMode, MaxSteps, bDry, DryRun, &ViaPts, &Result]()
+		FString AInfo;
+		const int32 LegCount = ViaPts.Num() + 1;
+		TWeakObjectPtr<UFGFactoryConnectionComponent> PrevEnd; // output end of the leg built last
+		TArray<TWeakObjectPtr<UFGFactoryConnectionComponent>> Joints;
+		bool bMoreLegs = false;
+		// Each leg gets its own turn on the game thread, some frames apart. Laid within one
+		// frame the belts look right, but do not join at the poles and nothing gets past.
+		auto RunLeg = [&](const int32 Leg)
 		{
+			bMoreLegs = false;
 			const FVector A(FX * 100.0, FY * 100.0, FZ * 100.0);
 			const FVector B(TX * 100.0, TY * 100.0, TZ * 100.0);
-			FString AInfo, BInfo;
-			UFGFactoryConnectionComponent* OutConn = FindConnectorNear(World, A, Radius * 100.0, true, AInfo);
+			FString BInfo;
+			UFGFactoryConnectionComponent* OutConn = Leg == 0 ? FindConnectorNear(World, A, Radius * 100.0, true, AInfo) : PrevEnd.Get();
+			if (Leg > 0 && !OutConn)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"the belt built last is gone\",\"legs\":%d,\"legsBuilt\":%d}"), LegCount, Leg);
+				return;
+			}
 			UFGFactoryConnectionComponent* InConn = FindConnectorNear(World, B, Radius * 100.0, false, BInfo);
 			const bool bFreeEnd = (OutConn != nullptr) && (InConn == nullptr);
 			if (!OutConn || (!InConn && !bFreeEnd))
@@ -2013,52 +2038,73 @@ namespace
 				return FinishHoloBuild(H, World, TEXT("build_belt"), bDry, &OutBelt);
 			};
 
-			const int32 LegCount = ViaPts.Num() + 1;
-			UFGFactoryConnectionComponent* LegStart = OutConn;
-			for (int32 Leg = 0; Leg < LegCount; ++Leg)
+			const bool bLastLeg = Leg == LegCount - 1;
+			AActor* Belt = nullptr;
+			Result = LayLeg(OutConn, bLastLeg ? InConn : nullptr, bLastLeg ? B : ViaPts[Leg], Belt);
+			if (bDry)
 			{
-				const bool bLastLeg = Leg == LegCount - 1;
-				AActor* Belt = nullptr;
-				Result = LayLeg(LegStart, bLastLeg ? InConn : nullptr, bLastLeg ? B : ViaPts[Leg], Belt);
-				if (bDry)
+				// Later legs start from a belt that does not exist yet, so a dry run
+				// can only check the first one. Say so instead of implying a full check.
+				if (LegCount > 1)
 				{
-					// Later legs start from a belt that does not exist yet, so a dry run
-					// can only check the first one. Say so instead of implying a full check.
-					if (LegCount > 1)
-					{
-						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsChecked\":1}"), LegCount);
-					}
-					return;
+					Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsChecked\":1}"), LegCount);
 				}
-				UFGFactoryConnectionComponent* NextStart = nullptr;
-				const bool bLegBuilt = Result.StartsWith(TEXT("{\"built\""));
-				if (bLegBuilt && !bLastLeg && Belt)
-				{
-					TArray<UFGFactoryConnectionComponent*> Ends;
-					Belt->GetComponents<UFGFactoryConnectionComponent>(Ends);
-					for (UFGFactoryConnectionComponent* E : Ends)
-					{
-						if (E && E->GetDirection() == EFactoryConnectionDirection::FCD_OUTPUT) { NextStart = E; break; }
-					}
-				}
-				if (!bLegBuilt || (!bLastLeg && !NextStart))
-				{
-					if (bLegBuilt)
-					{
-						Result = TEXT("{\"error\":\"built this leg but found no output end to continue from\"}");
-					}
-					if (LegCount > 1)
-					{
-						// Earlier legs stay in the world; report them so the caller can
-						// continue from there or dismantle them.
-						Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsBuilt\":%d}"), LegCount, Leg + (bLegBuilt ? 1 : 0));
-					}
-					return;
-				}
-				LegStart = NextStart;
+				return;
 			}
-			Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), LegCount, *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
-		});
+			UFGFactoryConnectionComponent* NextStart = nullptr;
+			const bool bLegBuilt = Result.StartsWith(TEXT("{\"built\""));
+			if (bLegBuilt && !bLastLeg && Belt)
+			{
+				TArray<UFGFactoryConnectionComponent*> Ends;
+				Belt->GetComponents<UFGFactoryConnectionComponent>(Ends);
+				for (UFGFactoryConnectionComponent* E : Ends)
+				{
+					if (E && E->GetDirection() == EFactoryConnectionDirection::FCD_OUTPUT) { NextStart = E; break; }
+				}
+			}
+			if (!bLegBuilt || (!bLastLeg && !NextStart))
+			{
+				if (bLegBuilt)
+				{
+					Result = TEXT("{\"error\":\"built this leg but found no output end to continue from\"}");
+				}
+				if (LegCount > 1)
+				{
+					// Earlier legs stay in the world; report them so the caller can
+					// continue from there or dismantle them.
+					Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d,\"legsBuilt\":%d}"), LegCount, Leg + (bLegBuilt ? 1 : 0));
+				}
+				return;
+			}
+			if (!bLastLeg)
+			{
+				PrevEnd = NextStart;
+				Joints.Add(NextStart);
+				bMoreLegs = true;
+				return;
+			}
+			// Belts that merely touch look joined but carry nothing across, so ask the game.
+			FString JointNote;
+			if (LegCount > 1)
+			{
+				int32 Joined = 0;
+				for (const TWeakObjectPtr<UFGFactoryConnectionComponent>& J : Joints)
+				{
+					if (J.IsValid() && J->IsConnected()) { ++Joined; }
+				}
+				JointNote = FString::Printf(TEXT(",\"joints\":%d,\"jointsConnected\":%d"), Joints.Num(), Joined);
+			}
+			Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"legs\":%d%s,\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), LegCount, *JointNote, *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+		};
+		for (int32 Leg = 0; Leg < LegCount; ++Leg)
+		{
+			Result.Reset();
+			if (!RunOnGameThread([&RunLeg, Leg]() { RunLeg(Leg); }) || !bMoreLegs)
+			{
+				break;
+			}
+			WaitGameFrames(5);
+		}
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
@@ -3417,7 +3463,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory, or into the storage, fuel generator or production machine (its inputs) nearest to storage_x/y/z, within 10 m. Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg, absolute; omit to keep the game's own alignment; snapping may limit it, check yawPlaced/yawMatched in the result), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: points the run passes through in order; builds one belt per leg with a pole at each point, dry_run checks only the first leg; jointsConnected must equal joints in the result, otherwise nothing gets past a pole), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_lift","description":"Build a conveyor lift from the OUTPUT connector near from_* (machine, storage or belt end). End it either with height (meters, whole numbers 4 to 48, negative goes down; top_yaw sets the world direction of the far end) or at the INPUT connector near to_*, which must face the lift from 1 to 3 m away (the lift stands about 3 m out from the output). Returns both ends with positions and whether they are connected; carry on with build_belt from 'out'. Args: from_x,from_y,from_z, height or to_x,to_y,to_z, top_yaw (deg), radius_m (default 2), query (default 'Conveyor Lift Mk.1'), dry_run (bool).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"height":{"type":"number"},"top_yaw":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
